@@ -6,10 +6,13 @@ import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.DataKey;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.NodeList;
+import com.github.javaparser.ast.PackageDeclaration;
+import com.github.javaparser.ast.body.BodyDeclaration;
 import com.github.javaparser.ast.body.CallableDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.EnumConstantDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
+import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.comments.BlockComment;
 import com.github.javaparser.ast.comments.Comment;
@@ -26,6 +29,7 @@ import com.github.javaparser.ast.expr.NormalAnnotationExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.SingleMemberAnnotationExpr;
 import com.github.javaparser.ast.expr.SwitchExpr;
+import com.github.javaparser.ast.modules.ModuleDeclaration;
 import com.github.javaparser.ast.nodeTypes.NodeWithAnnotations;
 import com.github.javaparser.ast.nodeTypes.NodeWithArguments;
 import com.github.javaparser.ast.stmt.BlockStmt;
@@ -44,6 +48,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -52,6 +57,7 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Predicate;
 
@@ -64,6 +70,7 @@ final class CommentUtils {
     private static final DataKey<NavigableSet<Position>> SOURCE_COMMENT_STARTS = new DataKey<>() {};
     private static final DataKey<List<Comment>> SEMICOLON_SUFFIX = new DataKey<>() {};
     private static final DataKey<List<Comment>> STATEMENT_ENDING = new DataKey<>() {};
+    private static final DataKey<CaseLabelSuffix> CASE_LABEL_SUFFIX = new DataKey<>() {};
     private static final DataKey<List<Comment>> CHAIN_DOT_PREFIX = new DataKey<>() {};
     private static final DataKey<List<Comment>> CHAIN_RECEIVER_TRAILING = new DataKey<>() {};
     private static final DataKey<List<Comment>> CHAIN_DOT_SUFFIX = new DataKey<>() {};
@@ -105,6 +112,17 @@ final class CommentUtils {
                     && beforeColon.isEmpty() && afterColon.isEmpty();
         }
     }
+
+    static final class CaseLabelSuffix {
+        final List<Comment> comments;
+        final boolean followsLabelComment;
+
+        CaseLabelSuffix(List<Comment> comments, boolean followsLabelComment) {
+            this.comments = comments;
+            this.followsLabelComment = followsLabelComment;
+        }
+    }
+
     private static final String IDENTITY_COMPARISON = "ReferenceEquality";
     private static final String PMD_IDENTITY_COMPARISON = "PMD.CompareObjectsWithEquals";
 
@@ -202,14 +220,30 @@ final class CommentUtils {
         }
     }
 
+    /** Detaches captured comments in one walk, including any mirrored owners. */
+    static void removeCommentOwnersAtPositions(Node root, Set<Position> positions) {
+        if (positions.isEmpty()) {
+            return;
+        }
+        root.walk(node -> {
+            node.getComment().filter(comment -> comment.getBegin().map(positions::contains).orElse(false))
+                    .ifPresent(comment -> node.removeComment());
+            removeOrphanComments(node, orphan -> orphan.getBegin().map(positions::contains).orElse(false));
+        });
+    }
+
     /** JavaParser removes orphans by structural equality, so rebuild survivors by identity. */
     @SuppressWarnings({IDENTITY_COMPARISON, PMD_IDENTITY_COMPARISON})
     static void removeOrphanCommentByIdentity(Node owner, Comment comment) {
+        removeOrphanComments(owner, orphan -> orphan == comment);
+    }
+
+    private static void removeOrphanComments(Node owner, Predicate<Comment> matches) {
         if (owner.getOrphanComments().isEmpty()) {
             return;
         }
         List<Comment> survivors = new ArrayList<>(owner.getOrphanComments());
-        if (!survivors.removeIf(orphan -> orphan == comment)) {
+        if (!survivors.removeIf(matches)) {
             return;
         }
         for (Comment orphan : new ArrayList<>(owner.getOrphanComments())) {
@@ -410,7 +444,8 @@ final class CommentUtils {
         return takeCommentsBetween(root, start, end, CommentUtils::isLineOrBlock);
     }
 
-    private static List<Comment> takeCommentsBetween(Node root, Position start, Position end, Predicate<Comment> include) {
+    private static List<Comment> takeCommentsBetween(Node root, Position start, Position end,
+            Predicate<Comment> include) {
         if (!sourceGapMayContainComments(root, start, end)) {
             return List.of();
         }
@@ -873,7 +908,7 @@ final class CommentUtils {
         });
     }
 
-    /** Preserves comments before the annotation closer and between neighboring annotations. */
+    /** Preserves comments within annotations and between an annotation and the next token. */
     static void normaliseAnnotationCommentOwners(Node root) {
         for (AnnotationExpr annotation : root.findAll(AnnotationExpr.class)) {
             if (annotation instanceof NormalAnnotationExpr normal && !normal.getPairs().isEmpty()) {
@@ -885,11 +920,9 @@ final class CommentUtils {
             if (!(parent instanceof NodeWithAnnotations<?>) || annotation.getEnd().isEmpty()) {
                 continue;
             }
-            followingCodePosition(annotation).ifPresent(end -> {
-                for (Comment comment : takeCommentsBetween(root, annotation.getEnd().orElseThrow(), end)) {
-                    parent.addOrphanComment(comment);
-                }
-            });
+            for (Comment comment : takeAnnotationSuffixComments(root, parent, annotation)) {
+                parent.addOrphanComment(comment);
+            }
         }
     }
 
@@ -907,8 +940,29 @@ final class CommentUtils {
         if (!(parent instanceof NodeWithAnnotations<?>) || annotation.getEnd().isEmpty()) {
             return List.of();
         }
+        return takeAnnotationSuffixComments(parent, parent, annotation);
+    }
+
+    private static List<Comment> takeAnnotationSuffixComments(Node root, Node parent, AnnotationExpr annotation) {
+        // JavaParser can attach Javadoc in this gap to the declaration's type or name.
         return followingCodePosition(annotation)
-                .map(end -> takeCommentsBetween(parent, annotation.getEnd().orElseThrow(), end)).orElseGet(List::of);
+                .map(end -> takeCommentsBetween(root, annotation.getEnd().orElseThrow(), end,
+                        comment -> isLineOrBlock(comment)
+                                || (comment.isJavadocComment() && isDeclarationAnnotation(parent, annotation))))
+                .orElseGet(List::of);
+    }
+
+    private static boolean isDeclarationAnnotation(Node parent, AnnotationExpr annotation) {
+        if (parent instanceof MethodDeclaration method) {
+            return !isInlineMethodAnnotation(method, annotation);
+        }
+        return parent instanceof BodyDeclaration<?> || parent instanceof PackageDeclaration || parent instanceof ModuleDeclaration;
+    }
+
+    static boolean isInlineMethodAnnotation(MethodDeclaration method, AnnotationExpr annotation) {
+        return method.getModifiers().getFirst().flatMap(Node::getBegin)
+                .flatMap(modifier -> annotation.getBegin().map(begin -> begin.isAfter(modifier)))
+                .orElse(false);
     }
 
     private static Optional<Position> followingCodePosition(Node node) {
@@ -935,8 +989,9 @@ final class CommentUtils {
                 .orElseGet(List::of);
     }
 
-    /** Keeps final-case comments inside the switch rather than after its closing brace. */
-    static void normaliseFinalSwitchEntryComments(Node root) {
+    /** Keeps case-label suffixes with their labels and final comments inside the switch. */
+    static void normaliseSwitchEntryComments(Node root) {
+        captureCaseLabelSuffixes(root);
         for (SwitchStmt statement : root.findAll(SwitchStmt.class)) {
             normaliseFinalSwitchEntryComments(root, statement, statement.getEntries());
         }
@@ -957,6 +1012,83 @@ final class CommentUtils {
                 last.addOrphanComment(comment);
             }
         }
+    }
+
+    private static void captureCaseLabelSuffixes(Node root) {
+        if (root.findData(SOURCE_COMMENT_STARTS).map(Set::isEmpty).orElse(false)) {
+            return;
+        }
+        Map<Position, Comment> byPosition = null;
+        Set<Position> captured = new HashSet<>();
+        for (SwitchEntry entry : root.findAll(SwitchEntry.class,
+                candidate -> candidate.getType() == SwitchEntry.Type.STATEMENT_GROUP)) {
+            var colon = caseLabelColon(entry);
+            if (colon.isEmpty()) {
+                continue;
+            }
+            Position colonEnd = colon.orElseThrow().getRange().orElseThrow().end;
+            if (!sourceGapMayContainComments(entry, colonEnd, new Position(colonEnd.line + 1, 1))) {
+                continue;
+            }
+            if (byPosition == null) {
+                byPosition = new HashMap<>();
+                for (Comment comment : root.getAllContainedComments()) {
+                    if (comment.getBegin().isPresent()) {
+                        byPosition.put(comment.getBegin().orElseThrow(), comment);
+                    }
+                }
+            }
+            List<Comment> suffix = caseLabelSuffix(colon.orElseThrow(), colonEnd.line, byPosition);
+            if (!suffix.isEmpty()) {
+                boolean followsLabelComment = entry.getBegin()
+                        .map(begin -> sourceGapMayContainComments(entry, begin, colonEnd)).orElse(false);
+                entry.setData(CASE_LABEL_SUFFIX, new CaseLabelSuffix(suffix, followsLabelComment));
+                for (Comment comment : suffix) {
+                    captured.add(comment.getBegin().orElseThrow());
+                }
+            }
+        }
+        // JavaParser can attach a comment after ':' to the label expression or the next entry.
+        removeCommentOwnersAtPositions(root, captured);
+    }
+
+    private static Optional<JavaToken> caseLabelColon(SwitchEntry entry) {
+        var statements = entry.getStatements();
+        var delimiter = statements.isEmpty() ? entry.getTokenRange().map(range -> range.getEnd())
+                : statements.get(0).getTokenRange().flatMap(range -> previousCodeToken(range.getBegin()));
+        return delimiter.filter(token -> token.getText().equals(":") && token.getRange().isPresent());
+    }
+
+    /** Returns the same-line comment group only if it ends in a line comment. */
+    private static List<Comment> caseLabelSuffix(JavaToken colon, int line, Map<Position, Comment> byPosition) {
+        List<Comment> comments = new ArrayList<>();
+        var token = colon.getNextToken();
+        while (token.isPresent()) {
+            JavaToken next = token.orElseThrow();
+            token = next.getNextToken();
+            if (next.getCategory().isWhitespaceButNotEndOfLine()) {
+                continue;
+            }
+            if (!next.getCategory().isComment() || next.getRange().isEmpty()
+                    || next.getRange().orElseThrow().end.line != line) {
+                break;
+            }
+            Comment comment = byPosition.get(next.getRange().orElseThrow().begin);
+            if (comment == null || !isLineOrBlock(comment)) {
+                break;
+            }
+            comments.add(comment);
+            if (comment instanceof LineComment) {
+                return comments;
+            }
+        }
+        return List.of();
+    }
+
+    static Optional<CaseLabelSuffix> takeCaseLabelSuffix(SwitchEntry entry) {
+        var suffix = entry.findData(CASE_LABEL_SUFFIX);
+        entry.removeData(CASE_LABEL_SUFFIX);
+        return suffix;
     }
 
     /** A comment after a grouped operand belongs after its closing parenthesis. */
